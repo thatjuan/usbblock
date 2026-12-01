@@ -1,13 +1,17 @@
 // usbblock hides chosen USB devices, or just their audio, from macOS.
 //
 // Whole devices are captured with IOUSBHostDevice's device-capture option, the
-// mechanism VM apps use for USB passthrough. Capture detaches every macOS driver
+// mechanism VM apps use for USB passthrough. Capture detaches the kernel drivers
 // from that device. Root does not need the com.apple.vm.device-access entitlement.
 // When the process exits, macOS resets captured devices and they come back.
+// Since macOS 27, capture no longer keeps usbaudiod off the device's interfaces, so
+// every interface of a captured device is also claimed, as below.
 //
 // With ":audio", IOUSBHostInterface claims only USB Audio interfaces (class 1), so
 // a camera keeps its video. usbaudiod holds these and ignores close requests; we
 // kill it and claim them in the gap before launchd restarts it.
+//
+// A device counts as blocked only while none of its interfaces are left to claim.
 //
 // On recent macOS, usbaudiod keeps a stale view when devices go away. We wait 5s
 // after the latest capture or pending audio claim, then restart it so CoreAudio
@@ -58,11 +62,18 @@ final class Blocker: @unchecked Sendable {
         let interface: IOUSBHostInterface
         let blocked: DaemonState.Blocked?
     }
+    /// An interface another client holds, waiting to be claimed for its device's record.
+    private struct Pending {
+        let service: io_service_t
+        let blocked: DaemonState.Blocked?
+    }
     private let started = Date()
     private var captured: [UInt64: Capture] = [:]
     private var claimed: [UInt64: Claim] = [:]
-    /// Audio interfaces usbaudiod got to first; retained until claimed or gone.
-    private var pending: [UInt64: io_service_t] = [:]
+    /// Interfaces usbaudiod got to first; services are retained until claimed or given up.
+    private var pending: [UInt64: Pending] = [:]
+    /// Devices left with interfaces we gave up on; cleared when the device is matched again.
+    private var failed: Set<DaemonState.Blocked> = []
     private var pendingAudioRestart: DispatchWorkItem?
     private var restartAttempts = 0
 
@@ -81,7 +92,7 @@ final class Blocker: @unchecked Sendable {
     }
 
     /// Releases claimed interfaces and restarts usbaudiod so it picks them up again.
-    /// Captured devices need nothing: macOS resets them when this process exits.
+    /// Captures need nothing more: macOS resets captured devices when this process exits.
     func releaseInterfaces() {
         queue.sync {
             if !claimed.isEmpty {
@@ -142,14 +153,22 @@ final class Blocker: @unchecked Sendable {
     /// Claims audio interfaces now, or queues held interfaces for an audio restart.
     private func drainInterfaces(_ iterator: io_iterator_t) {
         while case let service = IOIteratorNext(iterator), service != 0 {
-            if property(service, "bInterfaceClass") == audioInterfaceClass, !claim(service) {
-                // usbaudiod holds it; claim it during the next usbaudiod restart.
-                IOObjectRetain(service)
-                pending[entryID(service)] = service
+            if property(service, "bInterfaceClass") == audioInterfaceClass {
+                let blocked = USBRegistry.blocked(service, audioOnly: true)
+                if let blocked { failed.remove(blocked) }
+                claimOrQueue(service, blocked: blocked)
             }
             IOObjectRelease(service)
         }
         if !pending.isEmpty { scheduleAudioRestart() }
+    }
+
+    /// Claims an interface, or queues it for the next usbaudiod restart while usbaudiod holds it.
+    private func claimOrQueue(_ service: io_service_t, blocked: DaemonState.Blocked?) {
+        guard !claim(service, blocked: blocked) else { return }
+        IOObjectRetain(service)
+        pending[entryID(service)] = Pending(service: service, blocked: blocked)
+        writeState()
     }
 
     /// Detaches drivers through device capture and schedules CoreAudio cleanup.
@@ -164,17 +183,12 @@ final class Blocker: @unchecked Sendable {
                 self?.writeState()
                 log("released \(label) (device went away)")
             }
-            captured[id] = Capture(device: device, blocked: USBRegistry.blocked(service, audioOnly: false))
-            writeState()
+            let blocked = USBRegistry.blocked(service, audioOnly: false)
+            if let blocked { failed.remove(blocked) }
+            captured[id] = Capture(device: device, blocked: blocked)
             log("captured \(label)")
-            // Drivers that reattach do so within seconds (usbaudiod restarts after 5s).
-            IOObjectRetain(service)
-            queue.asyncAfter(deadline: .now() + 15) { [self] in
-                defer { IOObjectRelease(service) }
-                guard captured[id] != nil else { return }
-                let attached = driverCount(service)
-                if attached > 0 { log("warning: \(label) still has drivers on \(attached) interface(s)") }
-            }
+            forEachInterface(of: service) { claimOrQueue($0, blocked: blocked) }
+            writeState()
             scheduleAudioRestart()
         } catch {
             log("failed to capture \(label): \(error.localizedDescription)")
@@ -182,7 +196,7 @@ final class Blocker: @unchecked Sendable {
     }
 
     /// Opens an interface exclusively; returns false while another client holds it.
-    private func claim(_ service: io_service_t) -> Bool {
+    private func claim(_ service: io_service_t, blocked: DaemonState.Blocked?) -> Bool {
         let id = entryID(service)
         let number: Int = property(service, "bInterfaceNumber") ?? -1
         let label = describe(service) + " interface \(number)"
@@ -192,7 +206,7 @@ final class Blocker: @unchecked Sendable {
             self?.writeState()
             log("released \(label) (device went away)")
         }) else { return false }
-        claimed[id] = Claim(interface: interface, blocked: USBRegistry.blocked(service, audioOnly: true))
+        claimed[id] = Claim(interface: interface, blocked: blocked)
         writeState()
         log("claimed \(label)")
         return true
@@ -207,12 +221,13 @@ final class Blocker: @unchecked Sendable {
             killUSBAudio()
             let deadline = Date().addingTimeInterval(5)
             while !pending.isEmpty, Date() < deadline {
-                for (id, service) in pending where claim(service) {
-                    IOObjectRelease(service)
+                for (id, waiting) in pending where claim(waiting.service, blocked: waiting.blocked) {
+                    IOObjectRelease(waiting.service)
                     pending.removeValue(forKey: id)
                 }
                 usleep(2_000)
             }
+            writeState()
             guard !pending.isEmpty else { restartAttempts = 0; return }
             restartAttempts += 1
             if restartAttempts < 3 {
@@ -220,8 +235,10 @@ final class Blocker: @unchecked Sendable {
                 scheduleAudioRestart()
             } else {
                 log("giving up on \(pending.count) interface(s) after \(restartAttempts) usbaudiod restarts")
-                pending.values.forEach { IOObjectRelease($0) }
+                failed.formUnion(pending.values.compactMap(\.blocked))
+                pending.values.forEach { IOObjectRelease($0.service) }
                 pending.removeAll()
+                writeState()
                 restartAttempts = 0
             }
         }
@@ -229,28 +246,23 @@ final class Blocker: @unchecked Sendable {
         queue.asyncAfter(deadline: .now() + 5, execute: work)
     }
 
-    /// Interfaces of a device that have a driver or client attached. Capture leaves the
-    /// interfaces published but bare, so this is 0 when the device is truly hidden.
-    private func driverCount(_ service: io_service_t) -> Int {
+    /// Calls `body` with each interface a device publishes; services are released afterwards.
+    private func forEachInterface(of device: io_service_t, _ body: (io_service_t) -> Void) {
         var children: io_iterator_t = 0
-        guard IORegistryEntryGetChildIterator(service, kIOServicePlane, &children) == KERN_SUCCESS else { return 0 }
+        guard IORegistryEntryGetChildIterator(device, kIOServicePlane, &children) == KERN_SUCCESS else { return }
         defer { IOObjectRelease(children) }
-        var count = 0
         while case let child = IOIteratorNext(children), child != 0 {
-            var grandchild: io_registry_entry_t = 0
-            if IOObjectConformsTo(child, "IOUSBHostInterface") != 0,
-               IORegistryEntryGetChildEntry(child, kIOServicePlane, &grandchild) == KERN_SUCCESS {
-                count += 1
-                IOObjectRelease(grandchild)
-            }
+            if IOObjectConformsTo(child, "IOUSBHostInterface") != 0 { body(child) }
             IOObjectRelease(child)
         }
-        return count
     }
 
-    /// Deduplicates a device's audio interfaces into one public state row.
+    /// Writes one public row per device whose interfaces are all held.
+    /// Devices with interfaces still pending or given up are left out.
     private func writeState() {
-        let records = captured.values.compactMap(\.blocked) + claimed.values.compactMap(\.blocked)
+        let incomplete = failed.union(pending.values.compactMap(\.blocked))
+        let records = (captured.values.compactMap(\.blocked) + claimed.values.compactMap(\.blocked))
+            .filter { !incomplete.contains($0) }
         let blocked = Set(records).sorted {
             if $0.id.description != $1.id.description { return $0.id.description < $1.id.description }
             return $0.location < $1.location
